@@ -289,6 +289,12 @@ function viewMore(){
   html += `</div><div class="card">${sw("_cp","Контрольные точки","в 10:00 в день точки и за день до")}${sw("_tasks","Сроки задач месяца","за 5 дней до конца месяца, в 19:00")}</div>
     <button class="btn" data-act="ics">📅 Добавить в Календарь</button>
     <button class="btn ghost" data-act="ics-share">Поделиться файлом календаря</button>
+    <h2>Отчёт для ИИ</h2><div class="card"><p class="sub" style="margin:0">Сводка в Markdown: привычки по неделям, задачи, цели, контрольные точки и готовый запрос для разбора. Вставь в чат с ИИ.</p>
+    <div class="seg">${[["week","Неделя"],["month","Месяц"],["quarter","Квартал"],["all","Всё"]].map(([k,l])=>
+      `<button class="${(state.reportPeriod||"week")===k?"on":""}" data-act="rp" data-id="${k}">${l}</button>`).join("")}</div>
+    <textarea id="rnote" placeholder="Комментарий к периоду (необязательно): что мешало, что получилось, о чём спросить">${esc(state.reportNote||"")}</textarea>
+    <button class="btn" data-act="report-copy">📋 Скопировать отчёт</button>
+    <button class="btn ghost" data-act="report-share">Поделиться файлом .md</button></div>
     <h2>Данные</h2><div class="card"><p class="sub" style="margin:0">Всё хранится только на этом телефоне. Раз в месяц делайте резервную копию в Файлы.</p>
     <button class="btn ghost" data-act="export">Сохранить резервную копию</button>
     <button class="btn ghost" data-act="import">Восстановить из копии / новый план</button>
@@ -342,6 +348,81 @@ function buildICS(){
 }
 function icsFile(){ const { text, n } = buildICS(); return { file: new File([text], "goals-2027.ics", { type: "text/calendar" }), n }; }
 
+/* ---------- report for AI ---------- */
+const dm = d => `${pad(d.getDate())}.${pad(d.getMonth()+1)}`;
+function reportRange(kind){
+  const t = today();
+  if (kind === "month") return [new Date(t.getFullYear(), t.getMonth(), 1), t];
+  if (kind === "quarter") return [new Date(t.getFullYear(), Math.floor(t.getMonth()/3)*3, 1), t];
+  if (kind === "all"){ const ks = Object.keys(state.log).sort(); return [ks.length ? parse(ks[0]) : weekStart(t), t]; }
+  return [weekStart(t), t];
+}
+function sumRange(id, a, b){ let n = 0; for (let d = new Date(a); d <= b; d = addDays(d,1)) n += logGet(ymd(d), id); return n; }
+function buildReport(kind){
+  const t = today(), [from, to] = reportRange(kind);
+  const names = { week:"неделю", month:"месяц", quarter:"квартал", all:"всё время" };
+  const L = [];
+  L.push(`# Отчёт по целям: ${plan.title||""}`, ``, `Период: за ${names[kind]}, ${dm(from)}.${from.getFullYear()} – ${dm(to)}.${to.getFullYear()} · сформирован ${dm(t)}.${t.getFullYear()}`, ``);
+  L.push(`> Запрос к ИИ: разбери мой прогресс за этот период. Что идёт по плану, что проседает и почему это может быть, какие 3 конкретных изменения внести в план или привычки на следующий период. Будь честным, без утешений.`, ``);
+  if ((state.reportNote||"").trim()) L.push(`## Мой комментарий`, ``, state.reportNote.trim(), ``);
+
+  // weekly habits
+  const weeks = []; for (let w = weekStart(from); w <= to; w = addDays(w,7)) weeks.push(w);
+  const wk = (plan.habits||[]).filter(h => h.period !== "month");
+  L.push(`## Привычки по неделям`, ``, `| Привычка | Цель/нед | ${weeks.map(w=>`Нед ${isoWeek(w)} (${dm(w)})`).join(" | ")} | Недель с целью |`,
+         `| --- | --- | ${weeks.map(()=>"---").join(" | ")} | --- |`);
+  let tot = 0, got = 0;
+  for (const h of wk){
+    const st = h.startDate ? parse(h.startDate) : null; let ok = 0, cnt = 0;
+    const cells = weeks.map(w => { if (st && addDays(w,6) < st) return "—"; cnt++;
+      const end = addDays(w,6) > to ? to : addDays(w,6), n = sumRange(h.id, w, end);
+      tot += h.target; got += Math.min(n, h.target); if (n >= h.target) ok++; return String(n); });
+    L.push(`| ${h.title} | ${h.target} ${h.unit||""} | ${cells.join(" | ")} | ${cnt ? `${ok} из ${cnt}` : "ещё не началась"} |`);
+  }
+  L.push(``, `Итого по недельным привычкам: ${tot ? Math.round(got/tot*100) : 0}% от цели (текущая неделя может быть неполной).`, ``);
+
+  // monthly habits
+  const mh = (plan.habits||[]).filter(h => h.period === "month");
+  if (mh.length){
+    const months = []; for (let m = new Date(from.getFullYear(), from.getMonth(), 1); m <= to; m = new Date(m.getFullYear(), m.getMonth()+1, 1)) months.push(m);
+    L.push(`## Ежемесячные привычки`, ``, `| Привычка | Цель/мес | ${months.map(m=>MONTHS_N[m.getMonth()]).join(" | ")} |`, `| --- | --- | ${months.map(()=>"---").join(" | ")} |`);
+    for (const h of mh) L.push(`| ${h.title} | ${h.target} | ${months.map(m=>sumRange(h.id, m < from ? from : m, new Date(m.getFullYear(), m.getMonth()+1, 0) > to ? to : new Date(m.getFullYear(), m.getMonth()+1, 0))).join(" | ")} |`);
+    L.push(``);
+  }
+
+  // tasks
+  const curKey = ymd(t).slice(0,7), fromKey = ymd(from).slice(0,7);
+  let pm = (plan.months||[]).filter(m => m.id <= curKey && m.id >= fromKey);
+  if (!pm.length) pm = [currentMonth()].filter(Boolean);
+  for (const m of pm){
+    const dn = m.tasks.filter(x=>state.tasks[x.id]).length;
+    L.push(`## Задачи: ${m.title} — ${dn} из ${m.tasks.length}`, ``);
+    for (const x of m.tasks) L.push(`- [${state.tasks[x.id]?"x":" "}] ${x.area}: ${x.text}`);
+    L.push(``);
+  }
+  const later = (plan.months||[]).filter(m => m.id > curKey && !pm.includes(m));
+  if (later.length) L.push(`Следующие месяцы в плане: ${later.map(m=>m.title).join("; ")}.`, ``);
+
+  // goals
+  L.push(`## Главные цели`, ``); for (const g of plan.global||[]) L.push(`- **${g.title}** — ${g.result}`); L.push(``);
+  const med = plan.medium||[], mdn = med.filter(m=>state.goals[m.id]).length;
+  L.push(`## Средние цели — ${mdn} из ${med.length} отмечены выполненными`, ``);
+  for (const m of med) L.push(`- [${state.goals[m.id]?"x":" "}] ${m.area} · ${m.title}: ${m.criterion} (${m.when})`);
+  L.push(``);
+  const sm = plan.small||[];
+  if (sm.length){ L.push(`## Мелкие задачи`, ``); for (const x of sm) L.push(`- [${(state.small[x.id] ?? !!x.done)?"x":" "}] ${x.text}`); L.push(``); }
+
+  // checkpoints
+  const cps = (plan.checkpoints||[]).map(c=>({...c,d:parse(c.date)})).sort((a,b)=>a.d-b.d);
+  if (cps.length){
+    L.push(`## Контрольные точки`, ``);
+    for (const c of cps){ const n = daysBetween(t, c.d);
+      L.push(`- ${dm(c.d)}: ${c.text} — ${n < 0 ? "прошла" : n === 0 ? "сегодня" : `через ${n} ${plural(n,["день","дня","дней"])}`}`); }
+    L.push(``);
+  }
+  return L.join("\n");
+}
+
 /* ---------- export / import ---------- */
 function download(name, blob){ const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name;
   document.body.appendChild(a); a.click(); setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 1500); }
@@ -387,6 +468,12 @@ document.addEventListener("click", async e => {
     case "ics-share": { const { file } = icsFile(); await shareOrDownload(file); return; }
     case "export": { const f = new File([JSON.stringify({ plan, state, exported: new Date().toISOString() }, null, 1)],
         `goals-2027-backup-${ymd(today())}.json`, { type: "application/json" }); await shareOrDownload(f); return; }
+    case "rp": state.reportPeriod = id; save(); break;
+    case "report-copy": { const txt = buildReport(state.reportPeriod||"week");
+      try { await navigator.clipboard.writeText(txt); toast("Отчёт скопирован — вставь в чат"); }
+      catch { await shareOrDownload(new File([txt], `goals-report-${ymd(today())}.md`, { type:"text/markdown" })); } return; }
+    case "report-share": { const txt = buildReport(state.reportPeriod||"week");
+      await shareOrDownload(new File([txt], `goals-report-${ymd(today())}.md`, { type:"text/markdown" })); return; }
     case "reset": if (confirm("Удалить план и весь прогресс с этого телефона?")) { localStorage.removeItem(KEY_PLAN); localStorage.removeItem(KEY_STATE); location.reload(); } return;
   }
   render();
@@ -399,6 +486,7 @@ function saveTime(el){
 }
 // iOS отдаёт значение по-разному: при прокрутке колёсика (input), при закрытии (change/blur)
 ["input","change"].forEach(t => document.addEventListener(t, e => saveTime(e.target)));
+document.addEventListener("input", e => { if (e.target.id === "rnote"){ state.reportNote = e.target.value; save(); } });
 document.addEventListener("focusout", e => saveTime(e.target));
 
 /* ---------- shell ---------- */
